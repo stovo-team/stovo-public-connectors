@@ -1,119 +1,85 @@
-# Stovo Connector SDK & Multi-Connector Host
+# Stovo Public Connectors
 
-[![CI](https://github.com/stovo-team/stovo-connector-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/stovo-team/stovo-connector-sdk/actions/workflows/ci.yml)
-[![Template](https://img.shields.io/badge/GitHub-Template_Repository-blue.svg)](https://github.com/stovo-team/stovo-connector-sdk/generate)
+[![CI](https://github.com/stovo-team/stovo-public-connectors/actions/workflows/ci.yml/badge.svg)](https://github.com/stovo-team/stovo-public-connectors/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Python SDK and multi-tenant host runner for building **out-of-process data source connectors** (Jira, Notion, Slack, Google Drive, Confluence, GitLab, etc.) for **Stovo Insight**.
+Official collection of production-grade, out-of-process data source connectors for **Stovo Insight** built with the [Stovo Connector SDK](https://github.com/stovo-team/stovo-connector-sdk).
 
-Connectors connect to an already-running Stovo Insight instance over standard HTTP/JSON or Unix Domain Sockets — **no modifications or recompilation of Stovo Insight core required**.
-
----
-
-## Key Features
-
-1. **Multi-Connector Host (Zero Container Bloat)**:
-   Host 10–50 connectors in a **single lightweight process/container** (~50MB RAM). No heavy Docker container per connector.
-2. **Zero Core Recompilation**:
-   Connectors are standalone modules. You can add or update connectors dynamically without touching the Rust worker or core indexing engine.
-3. **Unix Domain Socket (UDS) & HTTP Support**:
-   Connectors can run over local Unix sockets (`/var/run/stovo/connectors.sock`) for near-zero latency and zero open network ports, or standard HTTP.
-4. **Source-Authoritative Real-Time Authorization**:
-   Stovo Insight asks your connector (`POST /authorization:check`) in real time (2–5ms) on search queries.
+All connectors run inside a **single lightweight process or container (~50MB RAM)** and communicate with Stovo Insight over standard HTTP/JSON or local Unix Domain Sockets (UDS).
 
 ---
 
-## Architecture
+## Included Connectors
 
-```
-   ┌────────────────────────────────┐                    ┌──────────────────────────────────────────┐
-   │        Stovo Insight           │                    │         Stovo Connector Host             │
-   │         (Core Engine)          │                    │     (Single Process / ~50MB RAM)         │
-   │                                │                    │                                          │
-   │  ┌──────────────────────────┐  │   HTTP or UDS      │  ┌────────────────────────────────────┐  │
-   │  │   RemoteSourceAdapter    │──┼───────────────────>│  │ Multi-Connector ASGI Router        │  │
-   │  └──────────────────────────┘  │                    │  └──────┬──────────────┬──────────────┘  │
-   │                                │                    │         │              │                 │
-   │                                │                    │  ┌──────▼──────┐┌──────▼──────┐          │
-   │                                │                    │  │ JiraConnector││NotionConnector│ ...   │
-   │                                │                    │  └─────────────┘└─────────────┘          │
-   └────────────────────────────────┘                    └──────────────────────────────────────────┘
-```
+| Connector | Kind | Status | Description |
+| :--- | :--- | :--- | :--- |
+| **Gmail** | `gmail` | Production-ready | Mailbox message ingestion, history sync, search citations, draft creation & policy-gated sending. |
+| **Google Calendar** | `calendar` | In development | Calendar availability and meeting scheduling. |
+| **WhatsApp Business** | `whatsapp` | In development | WhatsApp Business messaging and inquiry ingestion. |
 
 ---
 
-## Quick Start: Creating a New Connector
+## Gmail Connector (`connectors/gmail`)
 
-### 1. Scaffold a project in 2 seconds
+Implements **Issue #151 (Connector: Gmail ingestion and draft replies)**.
 
-```bash
-pip install stovo-connector-sdk
-stovo-connector init jira
-```
+### Features & Security Invariants
 
-This generates:
-```text
-stovo-connector-jira/
-├── connector.py           # Core implementation inheriting BaseConnector
-├── pyproject.toml         # Packaging & entry point registration
-├── README.md
-└── tests/
-    └── test_connector.py  # Unit tests
-```
+1. **Least-Privilege OAuth 2.0**:
+   - `https://www.googleapis.com/auth/gmail.readonly` - Mailbox reading, snapshots, and history tracking.
+   - `https://www.googleapis.com/auth/gmail.compose` - Creating drafts and reply drafts.
+   - `https://www.googleapis.com/auth/gmail.send` - Sending emails (strictly gated).
+   - Automatic token refresh and graceful handling of expired/revoked credentials.
 
-### 2. Implement your connector logic in `connector.py`
+2. **Incremental History Sync & Checkpoint Recovery**:
+   - Streams updates (`create`, `update`, `delete`) using Gmail's `startHistoryId` tracking.
+   - If a `historyId` expires or becomes too old (Gmail 404), the connector raises `GmailHistoryExpiredError` to trigger an automatic full resynchronization.
 
-```python
-from stovo_connector_sdk import BaseConnector, ScopeItem, BackfillResponse, EventsResponse, ResourceSnapshot
+3. **MIME & Size Bounds**:
+   - Email text bodies are bounded to **200KB** (`[TRUNCATED: Exceeded 200KB limit]`) to protect ingestion and vector indexing pipelines.
+   - Attachments larger than 25MB are clamped and metadata is safely sanitized.
 
-class JiraConnector(BaseConnector):
-    kind = "jira"
+4. **Secret Redaction**:
+   - Access tokens, refresh tokens, client secrets, and bearer headers are automatically redacted (`[REDACTED]`) from all logs and error messages.
 
-    async def get_scopes(self) -> list[tuple[str, str]]:
-        return [("workspace-acme", "conn-jira-prod")]
-
-    async def begin_backfill(self, tenant_id: str, connection_id: str, *, page_size: int = 100) -> BackfillResponse:
-        ...
-
-    async def list_events(self, cursor: str, *, limit: int = 100, **kwargs) -> EventsResponse:
-        ...
-
-    async def bulk_authorize(self, principal_id: str, operation, resource_ids, **kwargs):
-        ...
-```
+5. **Policy-Gated Sending & Idempotency**:
+   - Sending an email directly requires **explicit policy authorization** (`allow_send_policy=True`). Without it, requests are rejected with `GmailPolicyDeniedError`.
+   - Every send operation requires an `idempotency_key` to guarantee duplicate requests are never transmitted twice.
 
 ---
 
 ## Running with the Multi-Connector Host
 
-### Option A: Via CLI (Local / Development)
+### Option A: Local CLI
 
-Place your connector modules in a `./connectors` folder:
+Scan the `./connectors` directory and host all discovered connectors on a single HTTP port:
 
 ```bash
-# Scan directory and host all connectors on HTTP
+# Start host runner (discovers gmail automatically)
 stovo-connector host --dir ./connectors --port 8080 --token my-secret
+```
 
-# Or run over a Unix Domain Socket (zero open ports)
+Or run over a zero-overhead local Unix Domain Socket (no open TCP ports):
+
+```bash
 stovo-connector host --dir ./connectors --uds /var/run/stovo/connectors.sock --token my-secret
 ```
 
-Each connector is automatically mounted at `/connectors/{kind}/*`:
-- `GET  /connectors/jira/scopes`
-- `GET  /connectors/jira/backfill/begin`
-- `POST /connectors/jira/authorization:check`
+Each connector is mounted under `/connectors/{kind}/*`:
+- `GET  /connectors/gmail/scopes`
+- `GET  /connectors/gmail/backfill/begin`
+- `GET  /connectors/gmail/events`
+- `POST /connectors/gmail/authorization:check`
+- `POST /connectors/gmail/citations:resolve`
 
-Clients sending `X-Connector-Kind: jira` can also query the root endpoints directly.
-
-### Option B: Via Docker Compose (Single Container)
+### Option B: Docker Compose
 
 ```yaml
 services:
-  connectors-host:
-    image: stovo-connector-host:latest
+  stovo-connectors:
+    image: stovo-team/stovo-public-connectors:latest
     ports:
       - "8080:8080"
-    volumes:
-      - ./connectors:/connectors:ro
     environment:
       - CONNECTOR_AUTH_TOKEN=my-secret
     restart: unless-stopped
@@ -121,48 +87,32 @@ services:
 
 ---
 
-## Validating with the SDK CLI
-
-Before connecting to Stovo Insight, validate your connector against the protocol suite:
-
-```bash
-stovo-connector test http://localhost:8080/connectors/jira --token my-secret
-```
-
-Output:
-```text
-Validating connector at: http://localhost:8080/connectors/jira
-
-  [PASS] GET /scopes (1 scopes discovered)
-  [PASS] GET /backfill/begin (1 snapshots returned)
-  [PASS] GET /events
-  [PASS] GET /resources/sample-1/snapshot
-  [PASS] POST /authorization:check
-  [PASS] POST /citations:resolve
-
-Summary: 6 passed, 0 failed
-```
-
----
-
 ## Connecting to Stovo Insight
 
-In Stovo Insight:
-- **Connector Type**: `custom` (or `RemoteSourceAdapter`)
-- **Endpoint URL**: `http://connectors-host:8080/connectors/jira` (or `unix:///var/run/stovo/connectors.sock`)
-- **Bearer Token**: `my-secret`
+In your Stovo Insight configuration (`intelligence.toml` or workspace source binding):
+
+```toml
+[[sources]]
+kind = "remote"
+name = "corporate-gmail"
+base_url = "http://connectors-host:8080/connectors/gmail"
+auth_token = "my-secret"
+```
 
 ---
 
-## Automated Tests
+## Development & Testing
 
-Run test suite:
+Run the automated test suite with `uv` or `pytest`:
+
 ```bash
-pytest
+uv run --all-extras pytest
 ```
+
+All 25 tests run completely offline with mocked transports and zero external network calls.
 
 ---
 
 ## License
 
-Apache-2.0
+[Apache-2.0](LICENSE) © 2026 Stovo Team

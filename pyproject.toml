@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "stovo-connector-sdk"
+name = "stovo-public-connectors"
 version = "0.1.0"
-description = "SDK for building standalone external data connectors for Stovo Insight"
+description = "Official collection of public data source connectors for Stovo Insight"
 readme = "README.md"
 authors = [{ name = "Stovo Team", email = "dev@stovo.team" }]
 license = "Apache-2.0"
@@ -28,7 +28,10 @@ dev = [
     "mypy>=1.8.0",
 ]
 
+[tool.hatch.build.targets.wheel]
+packages = ["src/stovo_connector_sdk", "connectors"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
-
+asyncio_mode = "auto"

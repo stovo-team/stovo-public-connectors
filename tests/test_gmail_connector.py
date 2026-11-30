@@ -45,6 +45,7 @@ def make_test_config(
         ]
     return GmailConnectionConfig(
         tenant_id=tenant_id,
+        principal_id="owner-principal",
         connection_id=connection_id,
         email_address="agent@example.com",
         client_id="test_client_id_123",
@@ -218,6 +219,8 @@ async def test_gmail_connector_backfill_and_pagination():
 
     def mock_transport(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
+        if url.endswith("/profile"):
+            return httpx.Response(200, json={"historyId": "1000"})
         if "messages/msg_1" in url:
             return httpx.Response(
                 200,
@@ -257,16 +260,19 @@ async def test_gmail_connector_backfill_and_pagination():
     assert len(bf1.snapshots) == 1
     assert bf1.snapshots[0].resource_id == "msg_msg_1"
     assert bf1.snapshots[0].metadata["subject"] == "Hello"
-    assert bf1.cursor == "token_page_2"
+    assert bf1.cursor is not None
+    assert bf1.scope_reset is True
 
     # 2. Continue backfill
     bf2 = await connector.continue_backfill(
-        cursor="token_page_2",
+        cursor=bf1.cursor,
+        backfill_id=bf1.backfill_id,
         tenant_id=config.tenant_id,
         connection_id=config.connection_id,
     )
     assert len(bf2.snapshots) == 1
     assert bf2.cursor is None
+    assert bf2.fence_cursor == bf1.fence_cursor
 
 
 @pytest.mark.asyncio
@@ -302,24 +308,55 @@ async def test_gmail_connector_history_events_and_expired_recovery():
     client = GmailClient(config, http_client=http_client)
     connector = GmailConnector(connections=[config], clients={(config.tenant_id, config.connection_id): client})
 
+    from connectors.gmail.connector import _encode_cursor, _decode_cursor
+
     # Normal events replay
     events_resp = await connector.list_events(
-        cursor="1040",
+        cursor=_encode_cursor({"history": "1040", "sequence": 0}),
         tenant_id=config.tenant_id,
         connection_id=config.connection_id,
     )
     assert len(events_resp.events) == 2
     assert events_resp.events[0].kind == SourceEventKind.CREATE
     assert events_resp.events[1].kind == SourceEventKind.DELETE
-    assert events_resp.cursor == "1050"
+    assert _decode_cursor(events_resp.cursor)["history"] == "1050"
 
     # Expired history raises GmailHistoryExpiredError to trigger recovery
     with pytest.raises(GmailHistoryExpiredError):
         await connector.list_events(
-            cursor="999999",
+            cursor=_encode_cursor({"history": "999999", "sequence": 0}),
             tenant_id=config.tenant_id,
             connection_id=config.connection_id,
         )
+
+
+@pytest.mark.asyncio
+async def test_gmail_history_cursor_preserves_page_and_sequence():
+    from connectors.gmail.connector import _encode_cursor, _decode_cursor
+
+    config = make_test_config()
+    seen = []
+
+    def handler(request):
+        seen.append(dict(request.url.params))
+        if request.url.params.get("pageToken") == "next-page":
+            return httpx.Response(200, json={"historyId": "200", "history": [{
+                "id": "150", "messagesAdded": [{"message": {"id": "m2", "threadId": "t2"}}],
+            }]})
+        return httpx.Response(200, json={"historyId": "200", "nextPageToken": "next-page", "history": [{
+            "id": "150", "messagesAdded": [{"message": {"id": "m1", "threadId": "t1"}}],
+        }]})
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = GmailClient(config, http_client=http_client)
+    connector = GmailConnector(connections=[config], clients={(config.tenant_id, config.connection_id): client})
+    first = await connector.list_events(_encode_cursor({"history": "100", "sequence": 0}), tenant_id=config.tenant_id, connection_id=config.connection_id)
+    second = await connector.list_events(first.cursor, tenant_id=config.tenant_id, connection_id=config.connection_id)
+    assert first.has_more and not second.has_more
+    assert [first.events[0].source_sequence, second.events[0].source_sequence] == [1, 2]
+    assert seen[1]["startHistoryId"] == "100" and seen[1]["pageToken"] == "next-page"
+    assert _decode_cursor(second.cursor) == {"history": "200", "sequence": 2}
+    await connector.aclose()
 
 
 @pytest.mark.asyncio
@@ -340,7 +377,7 @@ async def test_gmail_connector_citations_and_auth():
 
     # Bulk authorization
     decisions = await connector.bulk_authorize(
-        principal_id="user_admin",
+        principal_id="owner-principal",
         operation=AuthorizationOperation.READ,
         resource_ids=["msg_1", "msg_2"],
         tenant_id=config.tenant_id,
@@ -348,3 +385,9 @@ async def test_gmail_connector_citations_and_auth():
     )
     assert len(decisions) == 2
     assert all(d.allowed for d in decisions)
+    denied = await connector.bulk_authorize(
+        principal_id="other-principal", operation=AuthorizationOperation.READ,
+        resource_ids=["msg_1"], tenant_id=config.tenant_id,
+        connection_id=config.connection_id,
+    )
+    assert not denied[0].allowed

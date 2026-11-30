@@ -72,17 +72,25 @@ Each connector is mounted under `/connectors/{kind}/*`:
 - `POST /connectors/gmail/authorization:check`
 - `POST /connectors/gmail/citations:resolve`
 
+The authenticated host also exposes Gmail connection management for an Insight server: `POST /connectors/gmail/connections` registers a mailbox from the server-side Google OAuth callback, `GET /connectors/gmail/connections?tenant_id=...` returns mailbox metadata only, and `DELETE /connectors/gmail/connections/{tenant_id}/{connection_id}` removes it. The host persists its managed Gmail credential file at `CONNECTOR_STATE_FILE` (default `/data/gmail-connections.json`) with mode `0600`; mount `/data` on a private persistent volume and set `CONNECTOR_AUTH_TOKEN`. The management API is not safe to expose publicly.
+
 ### Option B: Docker Compose
 
 ```yaml
 services:
   stovo-connectors:
-    image: stovo-team/stovo-public-connectors:latest
+    image: ghcr.io/stovo-team/stovo-public-connectors:latest
     ports:
       - "8080:8080"
     environment:
       - CONNECTOR_AUTH_TOKEN=my-secret
+      - CONNECTOR_STATE_FILE=/data/gmail-connections.json
+    volumes:
+      - connector-state:/data
     restart: unless-stopped
+
+volumes:
+  connector-state:
 ```
 
 ---

@@ -17,6 +17,10 @@ from .models import (
 )
 
 
+class ConnectorCursorExpired(Exception):
+    """The source cursor is no longer valid and requires a fresh backfill."""
+
+
 class BaseConnector(ABC):
     """Abstract base class for building an external data source connector for Stovo Insight."""
 

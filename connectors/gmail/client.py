@@ -11,6 +11,7 @@ import logging
 import re
 from typing import Any
 import httpx
+from stovo_connector_sdk.base import ConnectorCursorExpired
 
 from .models import (
     GmailAttachment,
@@ -40,7 +41,7 @@ class GmailAuthRevokedError(GmailClientError):
     """OAuth refresh token expired or access was revoked by user."""
 
 
-class GmailHistoryExpiredError(GmailClientError):
+class GmailHistoryExpiredError(GmailClientError, ConnectorCursorExpired):
     """The startHistoryId is out of date; requires full resynchronization."""
 
 
@@ -79,6 +80,9 @@ class GmailClient:
         self.config = config
         self._http = http_client or httpx.AsyncClient(timeout=15.0)
         self._sent_idempotency_keys: set[str] = set()
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
 
     async def ensure_valid_token(self) -> str:
         """Refresh OAuth token if expired or near expiration."""
@@ -290,6 +294,14 @@ class GmailClient:
         ids = [m["id"] for m in messages_meta if "id" in m]
         next_token = data.get("nextPageToken")
         return ids, next_token
+
+    async def get_history_fence(self) -> str:
+        """Capture the mailbox history position before enumerating messages."""
+        data = await self._request("GET", "profile")
+        history_id = str(data.get("historyId", ""))
+        if not history_id.isdigit():
+            raise GmailClientError("Gmail profile did not provide a history position")
+        return history_id
 
     async def get_message(self, message_id: str) -> GmailMessage:
         """Fetch full details and MIME structure for a message."""

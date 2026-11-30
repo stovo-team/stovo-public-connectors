@@ -19,6 +19,7 @@ from stovo_connector_sdk.models import (
     TextLocator,
 )
 from stovo_connector_sdk.server import create_multi_connector_app
+from connectors.gmail import GmailConnector, GmailConnectionConfig
 
 
 class DummyIssuesConnector(BaseConnector):
@@ -124,6 +125,44 @@ def test_multi_host_health(multi_client: TestClient) -> None:
     data = resp.json()
     assert data["status"] == "ok"
     assert set(data["connectors"]) == {"docs", "issues"}
+
+
+@pytest.mark.asyncio
+async def test_managed_gmail_connection_is_protected_and_persisted(tmp_path) -> None:
+    import httpx
+    state_file = tmp_path / "state" / "gmail.json"
+    gmail = GmailConnector()
+    app = create_multi_connector_app([gmail], auth_token="managed-secret", state_file=state_file)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        payload = {
+            "tenant_id": "workspace-1", "principal_id": "owner-id",
+            "connection_id": "gmail-1", "email_address": "user@example.com",
+            "client_id": "client-id", "client_secret": "client-secret", "access_token": "access-token",
+            "refresh_token": "refresh-token", "token_expiry": "2030-01-01T00:00:00Z",
+            "granted_scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+        }
+        assert (await client.post("/connectors/gmail/connections", json=payload)).status_code == 401
+        response = await client.post("/connectors/gmail/connections", json=payload,
+                               headers={"Authorization": "Bearer managed-secret"})
+        assert response.status_code == 200
+        assert "refresh-token" not in response.text
+        scopes = await client.get("/connectors/gmail/scopes", headers={"Authorization": "Bearer managed-secret"})
+        assert scopes.json()["scopes"] == [{"tenant_id": "workspace-1", "connection_id": "gmail-1"}]
+        metadata = await client.get("/connectors/gmail/connections", params={"tenant_id": "workspace-1"},
+                                    headers={"Authorization": "Bearer managed-secret"})
+        assert metadata.json()["connections"] == [{"connection_id": "gmail-1", "principal_id": "owner-id",
+                                                     "email_address": "user@example.com",
+                                                     "granted_scopes": ["https://www.googleapis.com/auth/gmail.readonly"]}]
+        assert "refresh-token" not in metadata.text
+    await gmail.aclose()
+    assert state_file.stat().st_mode & 0o777 == 0o600
+
+    restarted_gmail = GmailConnector()
+    restarted = create_multi_connector_app([restarted_gmail], auth_token="managed-secret", state_file=state_file)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=restarted), base_url="http://test") as client:
+        scopes = await client.get("/connectors/gmail/scopes", headers={"Authorization": "Bearer managed-secret"})
+        assert scopes.json()["scopes"] == [{"tenant_id": "workspace-1", "connection_id": "gmail-1"}]
+    await restarted_gmail.aclose()
 
 
 def test_multi_host_auth_rejection(multi_client: TestClient) -> None:

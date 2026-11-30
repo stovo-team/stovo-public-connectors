@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 import sys
 import click
@@ -223,7 +224,8 @@ Mount this directory into the Stovo Connector Host, or register entry point in `
 @click.option("--host", default="0.0.0.0", help="HTTP bind host")
 @click.option("--port", default=8080, type=int, help="HTTP bind port")
 @click.option("--uds", default=None, help="Unix domain socket path")
-@click.option("--token", default=None, help="Bearer authorization token")
+@click.option("--token", default=lambda: os.environ.get("CONNECTOR_AUTH_TOKEN"), help="Bearer authorization token")
+@click.option("--state-file", default=lambda: os.environ.get("CONNECTOR_STATE_FILE"), help="Private JSON file used to persist managed connection credentials")
 @click.option("--reload", is_flag=True, default=False, help="Enable auto-reload for development")
 def host_connectors(
     connectors_dir: str,
@@ -231,13 +233,14 @@ def host_connectors(
     port: int,
     uds: str | None,
     token: str | None,
+    state_file: str | None,
     reload: bool,
 ) -> None:
     """Run the Multi-Connector Host serving discovered connectors."""
     connectors = discover_connectors(directory=connectors_dir)
     click.echo(f"Discovered {len(connectors)} connector(s): {', '.join(connectors.keys()) or 'none'}")
 
-    app = create_multi_connector_app(connectors, auth_token=token)
+    app = create_multi_connector_app(connectors, auth_token=token, state_file=state_file)
 
     if uds:
         click.echo(f"Starting Multi-Connector Host on Unix Domain Socket: {uds}")

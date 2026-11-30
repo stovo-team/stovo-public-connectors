@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import json
+import os
+from pathlib import Path
 from typing import Annotated, Any, Callable
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 
-from .base import BaseConnector
+from .base import BaseConnector, ConnectorCursorExpired
+from connectors.gmail.models import GmailConnectionConfig
 from .models import (
     AuthorizeRequest,
     AuthorizeResponse,
@@ -172,6 +176,7 @@ def create_connector_app(connector: BaseConnector, auth_token: str | None = None
 def create_multi_connector_app(
     connectors: Mapping[str, BaseConnector] | Sequence[BaseConnector],
     auth_token: str | None = None,
+    state_file: str | Path | None = None,
 ) -> FastAPI:
     """Create a FastAPI application serving multiple connectors in a single process.
 
@@ -179,6 +184,11 @@ def create_multi_connector_app(
     In addition, root endpoints can route using `X-Connector-Kind` header.
     """
     app = FastAPI(title="Stovo Multi-Connector Host", version="0.1.0")
+
+    @app.exception_handler(ConnectorCursorExpired)
+    async def cursor_expired(_request: Request, _exc: ConnectorCursorExpired):
+        return JSONResponse(status_code=410, content={"detail": "source cursor expired"})
+
     verify_auth = _build_auth_verifier(auth_token)
 
     # Normalize to dictionary {kind: connector}
@@ -189,6 +199,9 @@ def create_multi_connector_app(
         for c in connectors:
             k = getattr(c, "kind", None) or c.__class__.__name__.lower().removesuffix("connector")
             connector_map[k] = c
+
+    if "gmail" in connector_map and state_file is not None and not auth_token:
+        raise ValueError("Gmail connection management requires a bearer auth token")
 
     @app.get("/health")
     async def health():
@@ -207,6 +220,47 @@ def create_multi_connector_app(
     for kind, conn in connector_map.items():
         router = create_connector_router(conn, verify_auth=verify_auth)
         app.include_router(router, prefix=f"/connectors/{kind}", tags=[kind])
+
+    gmail = connector_map.get("gmail")
+    if gmail is not None and callable(getattr(gmail, "register_connection", None)):
+        def persist_gmail_connections() -> None:
+            if state_file is None:
+                return
+            destination = Path(state_file)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            entries = [item.model_dump(mode="json") for item in gmail.connection_configs]
+            temporary = destination.with_suffix(destination.suffix + ".tmp")
+            temporary.write_text(json.dumps(entries, separators=(",", ":")), encoding="utf-8")
+            os.chmod(temporary, 0o600)
+            temporary.replace(destination)
+
+        if state_file is not None:
+            source = Path(state_file)
+            if source.exists():
+                for item in json.loads(source.read_text(encoding="utf-8")):
+                    gmail.register_connection(GmailConnectionConfig.model_validate(item))
+
+        @app.post("/connectors/gmail/connections", dependencies=[Depends(verify_auth)])
+        async def register_gmail_connection(config: GmailConnectionConfig):
+            gmail.register_connection(config)
+            persist_gmail_connections()
+            return {"connected": True, "tenant_id": config.tenant_id,
+                    "connection_id": config.connection_id, "email_address": config.email_address}
+
+        @app.get("/connectors/gmail/connections", dependencies=[Depends(verify_auth)])
+        async def list_gmail_connections(tenant_id: str = Query(..., min_length=1, max_length=256)):
+            return {"connections": [
+                {"connection_id": item.connection_id, "principal_id": item.principal_id,
+                 "email_address": item.email_address,
+                 "granted_scopes": item.granted_scopes}
+                for item in gmail.connection_configs if item.tenant_id == tenant_id
+            ]}
+
+        @app.delete("/connectors/gmail/connections/{tenant_id}/{connection_id}", dependencies=[Depends(verify_auth)])
+        async def delete_gmail_connection(tenant_id: str, connection_id: str):
+            gmail.disconnect_connection(tenant_id, connection_id)
+            persist_gmail_connections()
+            return {"connected": False, "tenant_id": tenant_id, "connection_id": connection_id}
 
     # Helper to resolve connector for root fallback
     def _resolve_connector(
@@ -291,6 +345,19 @@ def create_multi_connector_app(
             tenant_id=x_tenant_id,
             connection_id=x_connection_id,
         )
+
+    @app.get("/resources/{resource_id}/snapshot", response_model=ResourceSnapshot, dependencies=[Depends(verify_auth)])
+    async def root_get_snapshot(
+        resource_id: str, revision_id: str,
+        x_connector_kind: Annotated[str | None, Header(alias="X-Connector-Kind")] = None,
+        x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-ID")] = None,
+        x_connection_id: Annotated[str | None, Header(alias="X-Connection-ID")] = None,
+    ):
+        if not x_tenant_id or not x_connection_id:
+            raise HTTPException(status_code=400, detail="Tenant and connection are required")
+        conn = _resolve_connector(x_connector_kind, None)
+        return await conn.get_snapshot(resource_id, revision_id, tenant_id=x_tenant_id,
+                                       connection_id=x_connection_id)
 
     @app.post("/authorization:check", response_model=AuthorizeResponse, dependencies=[Depends(verify_auth)])
     async def root_bulk_authorize(

@@ -43,6 +43,7 @@ class GmailMessage(BaseModel):
 class GmailConnectionConfig(BaseModel):
     """Multi-tenant connection credentials and granted scopes."""
     tenant_id: str
+    principal_id: str
     connection_id: str
     email_address: str
     client_id: str

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 from datetime import datetime, timezone
 import logging
 from typing import Sequence
+from uuid import uuid4
 
 from stovo_connector_sdk import (
     AuthorizationDecision,
@@ -52,6 +55,20 @@ except (ImportError, ValueError):
 logger = logging.getLogger("stovo_connectors.gmail")
 
 
+def _encode_cursor(value: dict) -> str:
+    return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).decode().rstrip("=")
+
+
+def _decode_cursor(value: str) -> dict:
+    try:
+        result = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
+        if not isinstance(result, dict):
+            raise ValueError
+        return result
+    except (ValueError, TypeError, UnicodeDecodeError) as exc:
+        raise ValueError("invalid Gmail cursor") from exc
+
+
 class GmailConnector(BaseConnector):
     """Source-authoritative connector for indexing Gmail mailboxes and drafting replies."""
 
@@ -77,12 +94,21 @@ class GmailConnector(BaseConnector):
         self._clients[key] = client or GmailClient(config)
         logger.info("Registered Gmail connection for %s / %s (%s)", config.tenant_id, config.connection_id, config.email_address)
 
+    @property
+    def connection_configs(self) -> tuple[GmailConnectionConfig, ...]:
+        """Return current configs for encrypted/persisted host state; callers must not log them."""
+        return tuple(self._connections.values())
+
     def disconnect_connection(self, tenant_id: str, connection_id: str) -> None:
         """Revoke and remove connection credentials."""
         key = (tenant_id, connection_id)
         self._connections.pop(key, None)
         self._clients.pop(key, None)
         logger.info("Disconnected Gmail connection for %s / %s", tenant_id, connection_id)
+
+    async def aclose(self) -> None:
+        for client in tuple(self._clients.values()):
+            await client.aclose()
 
     def _get_client(self, tenant_id: str | None, connection_id: str | None) -> GmailClient:
         if not tenant_id or not connection_id:
@@ -106,6 +132,8 @@ class GmailConnector(BaseConnector):
     ) -> BackfillResponse:
         """Start initial snapshot backfill of mailbox messages."""
         client = self._get_client(tenant_id, connection_id)
+        fence = await client.get_history_fence()
+        backfill_id = uuid4().hex
         message_ids, next_page_token = await client.list_messages_page(max_results=page_size)
 
         snapshots: list[ResourceSnapshot] = []
@@ -136,15 +164,16 @@ class GmailConnector(BaseConnector):
                         },
                     )
                 )
-            except Exception as err:
-                logger.warning("Failed to fetch message %s during backfill: %s", msg_id, err)
+            except Exception:
+                logger.warning("Failed to fetch message during backfill")
+                raise
 
-        fence = client.config.last_history_id or (snapshots[0].revision_id if snapshots else "1")
         return BackfillResponse(
             snapshots=snapshots,
-            cursor=next_page_token,
-            fence_cursor=fence,
-            backfill_id=f"bf_gmail_{tenant_id}_{connection_id}",
+            cursor=_encode_cursor({"page": next_page_token, "fence": fence}) if next_page_token else None,
+            fence_cursor=_encode_cursor({"history": fence, "sequence": 0}),
+            scope_reset=True,
+            backfill_id=backfill_id,
         )
 
     async def continue_backfill(
@@ -158,8 +187,12 @@ class GmailConnector(BaseConnector):
     ) -> BackfillResponse:
         """Fetch next page of messages until cursor is None."""
         client = self._get_client(tenant_id, connection_id)
+        position = _decode_cursor(cursor)
+        page_token, fence = position.get("page"), position.get("fence")
+        if not isinstance(page_token, str) or not isinstance(fence, str):
+            raise ValueError("invalid Gmail backfill cursor")
         message_ids, next_page_token = await client.list_messages_page(
-            page_token=cursor, max_results=page_size
+            page_token=page_token, max_results=page_size
         )
 
         snapshots: list[ResourceSnapshot] = []
@@ -187,12 +220,14 @@ class GmailConnector(BaseConnector):
                         },
                     )
                 )
-            except Exception as err:
-                logger.warning("Failed to fetch message %s in continue_backfill: %s", msg_id, err)
+            except Exception:
+                logger.warning("Failed to fetch message during backfill")
+                raise
 
         return BackfillResponse(
             snapshots=snapshots,
-            cursor=next_page_token,
+            cursor=_encode_cursor({"page": next_page_token, "fence": fence}) if next_page_token else None,
+            fence_cursor=_encode_cursor({"history": fence, "sequence": 0}),
             backfill_id=backfill_id,
         )
 
@@ -206,21 +241,31 @@ class GmailConnector(BaseConnector):
     ) -> EventsResponse:
         """Replay incremental changes (messageAdded, messageDeleted, labelsChanged)."""
         client = self._get_client(tenant_id, connection_id)
+        position = _decode_cursor(cursor)
+        history = position.get("history")
+        page_token = position.get("page")
+        sequence = position.get("sequence")
+        if not isinstance(history, str) or not history.isdigit() or not isinstance(sequence, int) or sequence < 0:
+            raise ValueError("invalid Gmail history cursor")
 
         try:
-            history_events, next_page_token, current_history_id = await client.list_history(
-                start_history_id=cursor, max_results=limit
-            )
+            while True:
+                history_events, next_page_token, current_history_id = await client.list_history(
+                    start_history_id=history, page_token=page_token, max_results=limit
+                )
+                if history_events or not next_page_token:
+                    break
+                page_token = next_page_token
         except GmailHistoryExpiredError:
             logger.error("Gmail historyId expired for %s/%s. Scope reset required.", tenant_id, connection_id)
-            # Re-raise or return empty with reset indicator
             raise
 
         events: list[SourceEvent] = []
         now = datetime.now(timezone.utc)
-        seq = 1
+        seq = sequence
 
         for h_event in history_events:
+            seq += 1
             kind = SourceEventKind.UPDATE
             if h_event.event_type == "messageAdded":
                 kind = SourceEventKind.CREATE
@@ -235,17 +280,18 @@ class GmailConnector(BaseConnector):
                     resource_id=f"msg_{h_event.message_id}",
                     revision_id=h_event.history_id,
                     order_token=f"{h_event.history_id}:{seq}",
-                    source_sequence=int(h_event.history_id) if h_event.history_id.isdigit() else seq,
+                    source_sequence=seq,
                     container_id=f"thread_{h_event.thread_id}",
                     kind=kind,
+                    tombstone=kind == SourceEventKind.DELETE,
                     observed_at=now,
                 )
             )
-            seq += 1
-
         return EventsResponse(
             events=events,
-            cursor=current_history_id,
+            cursor=(_encode_cursor({"history": history, "page": next_page_token, "sequence": seq})
+                    if next_page_token else
+                    _encode_cursor({"history": current_history_id, "sequence": seq}) if events else cursor),
             has_more=bool(next_page_token),
         )
 
@@ -266,9 +312,9 @@ class GmailConnector(BaseConnector):
             tenant_id=client.config.tenant_id,
             connection_id=client.config.connection_id,
             resource_id=f"msg_{msg.message_id}",
-            revision_id=revision_id or msg.history_id,
-            content_revision_id=revision_id or msg.history_id,
-            metadata_revision_id=revision_id or msg.history_id,
+            revision_id=msg.history_id,
+            content_revision_id=msg.history_id,
+            metadata_revision_id=msg.history_id,
             observed_at=msg.internal_date,
             content=msg.body_text,
             metadata={
@@ -298,7 +344,7 @@ class GmailConnector(BaseConnector):
 
         # Validate that requesting principal is permitted for this connection
         # By default, owner/member of the tenant connection has read access
-        is_allowed = bool(principal_id)
+        is_allowed = bool(principal_id) and principal_id == client.config.principal_id
 
         for r_id in resource_ids:
             decisions.append(

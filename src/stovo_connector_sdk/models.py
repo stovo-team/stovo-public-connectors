@@ -60,6 +60,7 @@ class SourceEvent(BaseModel):
     observed_at: datetime
     kind: SourceEventKind = SourceEventKind.CREATE
     policy_refs: list[str] = Field(default_factory=list)
+    tombstone: bool = False
 
 
 class TextLocator(BaseModel):

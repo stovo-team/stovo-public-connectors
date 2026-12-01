@@ -127,6 +127,10 @@ class GmailConnector(BaseConnector):
         """Return all active (tenant_id, connection_id) pairs."""
         return list(self._connections.keys())
 
+    def principal_for(self, tenant_id: str, connection_id: str) -> str | None:
+        config = self._connections.get((tenant_id, connection_id))
+        return config.principal_id if config is not None else None
+
     async def begin_backfill(
         self, tenant_id: str, connection_id: str, *, page_size: int = 100
     ) -> BackfillResponse:

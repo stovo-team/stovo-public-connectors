@@ -3,9 +3,9 @@
 [![CI](https://github.com/stovo-team/stovo-public-connectors/actions/workflows/ci.yml/badge.svg)](https://github.com/stovo-team/stovo-public-connectors/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Official collection of production-grade, out-of-process data source connectors for **Stovo Insight** built with the [Stovo Connector SDK](https://github.com/stovo-team/stovo-connector-sdk).
+Official collection of production-grade data source connector implementations for **Stovo Insight** built with the [Stovo Connector SDK](https://github.com/stovo-team/stovo-connector-sdk).
 
-All connectors run inside a **single lightweight process or container (~50MB RAM)** and communicate with Stovo Insight over standard HTTP/JSON or local Unix Domain Sockets (UDS).
+Stovo deployment loads connector implementations into the existing Insight API process and uses the versioned HTTP/JSON contract over its private Docker network. The SDK also supports a standalone host process or container for independent installations.
 
 ---
 
@@ -58,6 +58,21 @@ Scan the `./connectors` directory and host all discovered connectors on a single
 # Start host runner (discovers gmail automatically)
 stovo-connector host --dir ./connectors --port 8080 --token my-secret
 ```
+
+### Runtime plugins
+
+The host can add or replace connector implementations without restarting its process. Keep plugin implementations in `connectors/runtime/<kind>/connector.py` (with sibling modules as needed). The Stovo deployment loads this host inside the API process; its sync timer checks out repository revisions and requests a reload at:
+
+```bash
+curl -X POST http://127.0.0.1:8000/internal/connector-host/connectors/reload \
+  -H "Authorization: Bearer $INTELLIGENCE_CONNECTOR_SERVICE_TOKEN"
+```
+
+The host validates and discovers the full plugin directory before swapping the live registry. Built-in connector kinds cannot be replaced by runtime plugins. `/connectors` reports the live kinds; protocol calls use the root paths with `X-Connector-Kind`. The internal route is not exposed by the Stovo Caddy configuration.
+
+Every user-scoped connector must implement `principal_for(tenant_id, connection_id)` and return the owning Stovo principal. The host includes it in `/scopes`; Stovo uses it to bind ingestion work to the source owner. This is connector contract metadata, separate from any external account credentials. Plugin imports must use dependencies already present in the Stovo API image.
+
+In the Stovo deployment, a host timer checks this repository every five minutes, switches to a complete repository revision, and calls the protected reload route. Connector additions and updates are discovered by the running Stovo scheduler and worker without restarting Stovo Insight.
 
 Or run over a zero-overhead local Unix Domain Socket (no open TCP ports):
 

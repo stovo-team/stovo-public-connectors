@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Annotated, Any, Callable
@@ -23,6 +24,8 @@ from .models import (
     ScopeItem,
     TextLocator,
 )
+
+logger = logging.getLogger("stovo_connector_sdk.server")
 
 
 def _build_auth_verifier(auth_token: str | None) -> Callable[..., Any]:
@@ -55,7 +58,10 @@ def create_connector_router(
     @router.get("/scopes", response_model=dict[str, list[ScopeItem]])
     async def get_scopes():
         scopes = await connector.get_scopes()
-        return {"scopes": [ScopeItem(tenant_id=t, connection_id=c) for t, c in scopes]}
+        return {"scopes": [
+            ScopeItem(tenant_id=t, connection_id=c, principal_id=connector.principal_for(t, c))
+            for t, c in scopes
+        ]}
 
     @router.get("/backfill/begin", response_model=BackfillResponse)
     async def begin_backfill(
@@ -177,6 +183,8 @@ def create_multi_connector_app(
     connectors: Mapping[str, BaseConnector] | Sequence[BaseConnector],
     auth_token: str | None = None,
     state_file: str | Path | None = None,
+    connector_loader: Callable[[], Mapping[str, BaseConnector]] | None = None,
+    runtime_connector_kinds: set[str] | None = None,
 ) -> FastAPI:
     """Create a FastAPI application serving multiple connectors in a single process.
 
@@ -199,6 +207,12 @@ def create_multi_connector_app(
         for c in connectors:
             k = getattr(c, "kind", None) or c.__class__.__name__.lower().removesuffix("connector")
             connector_map[k] = c
+    app.state.connector_map = connector_map
+    app.state.connector_loader = connector_loader
+    app.state.runtime_connector_kinds = set(runtime_connector_kinds or ())
+
+    def current_connectors() -> dict[str, BaseConnector]:
+        return app.state.connector_map
 
     if "gmail" in connector_map and state_file is not None and not auth_token:
         raise ValueError("Gmail connection management requires a bearer auth token")
@@ -207,14 +221,66 @@ def create_multi_connector_app(
     async def health():
         return {
             "status": "ok",
-            "connectors": list(connector_map.keys()),
+            "connectors": list(current_connectors().keys()),
         }
 
     @app.get("/connectors", dependencies=[Depends(verify_auth)])
     async def list_connectors():
-        return {
-            "connectors": list(connector_map.keys()),
-        }
+        return {"connectors": sorted(current_connectors().keys())}
+
+    @app.post("/connectors/reload", dependencies=[Depends(verify_auth)])
+    async def reload_connectors():
+        loader = app.state.connector_loader
+        if loader is None:
+            raise HTTPException(status_code=409, detail="Connector plugin reload is not configured")
+        try:
+            discovered = loader()
+        except Exception as err:
+            logger.exception("runtime_connector_discovery_failed")
+            raise HTTPException(
+                status_code=422,
+                detail="Connector discovery failed; see connector host logs",
+            ) from err
+        current = current_connectors()
+        invalid = sorted(
+            kind for kind in discovered
+            if kind == "reload" or not kind or any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for ch in kind)
+        )
+        if invalid:
+            raise HTTPException(status_code=422, detail=f"Invalid connector kinds: {', '.join(invalid)}")
+        runtime_kinds = app.state.runtime_connector_kinds
+        duplicates = sorted(set(discovered).intersection(current).difference(runtime_kinds))
+        if duplicates:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Connector kind already loaded: {', '.join(duplicates)}",
+            )
+        next_connectors = {kind: connector for kind, connector in current.items() if kind not in runtime_kinds}
+        next_connectors.update(discovered)
+        if runtime_kinds:
+            def belongs_to_runtime_connector(route) -> bool:
+                route_prefix = getattr(route, "path", "")
+                if not route_prefix:
+                    route_prefix = getattr(getattr(route, "include_context", None), "prefix", "")
+                return any(
+                    route_prefix == f"/connectors/{kind}"
+                    or route_prefix.startswith(f"/connectors/{kind}/")
+                    for kind in runtime_kinds
+                )
+
+            app.router.routes = [
+                route for route in app.router.routes
+                if not belongs_to_runtime_connector(route)
+            ]
+        for kind, connector in discovered.items():
+            app.include_router(
+                create_connector_router(connector, verify_auth=verify_auth),
+                prefix=f"/connectors/{kind}",
+                tags=[kind],
+            )
+        app.state.connector_map = next_connectors
+        app.state.runtime_connector_kinds = set(discovered)
+        return {"loaded": sorted(discovered), "connectors": sorted(next_connectors)}
 
     # Mount per-connector routers under /connectors/{kind}
     for kind, conn in connector_map.items():
@@ -269,15 +335,15 @@ def create_multi_connector_app(
     ) -> BaseConnector:
         target_kind = x_connector_kind or connector_param
         if target_kind:
-            if target_kind not in connector_map:
+            if target_kind not in current_connectors():
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Connector '{target_kind}' not found on this host",
                 )
-            return connector_map[target_kind]
+            return current_connectors()[target_kind]
 
-        if len(connector_map) == 1:
-            return next(iter(connector_map.values()))
+        if len(current_connectors()) == 1:
+            return next(iter(current_connectors().values()))
 
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -292,7 +358,14 @@ def create_multi_connector_app(
     ):
         conn = _resolve_connector(x_connector_kind, connector)
         scopes = await conn.get_scopes()
-        return {"scopes": [ScopeItem(tenant_id=t, connection_id=c) for t, c in scopes]}
+        return {"scopes": [
+            ScopeItem(
+                tenant_id=t,
+                connection_id=c,
+                principal_id=conn.principal_for(t, c),
+            )
+            for t, c in scopes
+        ]}
 
     @app.get("/backfill/begin", response_model=BackfillResponse, dependencies=[Depends(verify_auth)])
     async def root_begin_backfill(

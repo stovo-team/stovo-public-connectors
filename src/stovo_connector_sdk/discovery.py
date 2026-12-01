@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import importlib.util
+import hashlib
 import inspect
 import logging
 from pathlib import Path
@@ -26,6 +27,7 @@ def discover_connectors(
     2. File-based plugin discovery scanning the specified `directory`
     """
     connectors: dict[str, BaseConnector] = {}
+    importlib.invalidate_caches()
 
     # 1. Entry points discovery
     try:
@@ -67,9 +69,17 @@ def discover_connectors(
                             python_files.append(init_candidate)
 
             for py_path in python_files:
-                module_name = f"stovo_discovered_{py_path.stem}_{abs(hash(str(py_path)))}"
+                fingerprint = hashlib.sha256()
+                for source_file in sorted(py_path.parent.rglob("*.py")):
+                    fingerprint.update(str(source_file.relative_to(py_path.parent)).encode("utf-8"))
+                    fingerprint.update(source_file.read_bytes())
+                module_name = f"stovo_discovered_{py_path.stem}_{fingerprint.hexdigest()[:16]}"
                 try:
-                    spec = importlib.util.spec_from_file_location(module_name, py_path)
+                    spec = importlib.util.spec_from_file_location(
+                        module_name,
+                        py_path,
+                        submodule_search_locations=[str(py_path.parent)],
+                    )
                     if spec is None or spec.loader is None:
                         continue
                     mod = importlib.util.module_from_spec(spec)

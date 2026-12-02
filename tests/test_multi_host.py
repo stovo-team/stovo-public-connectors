@@ -147,7 +147,9 @@ async def test_managed_gmail_connection_is_protected_and_persisted(tmp_path) -> 
         assert response.status_code == 200
         assert "refresh-token" not in response.text
         scopes = await client.get("/connectors/gmail/scopes", headers={"Authorization": "Bearer managed-secret"})
-        assert scopes.json()["scopes"] == [{"tenant_id": "workspace-1", "connection_id": "gmail-1"}]
+        assert scopes.json()["scopes"] == [{
+            "tenant_id": "workspace-1", "connection_id": "gmail-1", "principal_id": "owner-id",
+        }]
         metadata = await client.get("/connectors/gmail/connections", params={"tenant_id": "workspace-1"},
                                     headers={"Authorization": "Bearer managed-secret"})
         assert metadata.json()["connections"] == [{"connection_id": "gmail-1", "principal_id": "owner-id",
@@ -161,8 +163,73 @@ async def test_managed_gmail_connection_is_protected_and_persisted(tmp_path) -> 
     restarted = create_multi_connector_app([restarted_gmail], auth_token="managed-secret", state_file=state_file)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=restarted), base_url="http://test") as client:
         scopes = await client.get("/connectors/gmail/scopes", headers={"Authorization": "Bearer managed-secret"})
-        assert scopes.json()["scopes"] == [{"tenant_id": "workspace-1", "connection_id": "gmail-1"}]
+        assert scopes.json()["scopes"] == [{
+            "tenant_id": "workspace-1", "connection_id": "gmail-1", "principal_id": "owner-id",
+        }]
     await restarted_gmail.aclose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_connector_reload_adds_kind_without_rebuilding_host():
+    import httpx
+    from examples.minimal_connector import DummyDocsConnector
+
+    class RuntimeConnector(DummyDocsConnector):
+        kind = "calendar"
+
+        def __init__(self, tenant_id):
+            self.tenant_id = tenant_id
+
+        async def get_scopes(self):
+            return [(self.tenant_id, "connection-1")]
+
+        def principal_for(self, tenant_id, connection_id):
+            return f"{tenant_id}-owner"
+
+    available = {}
+    docs = DummyDocsConnector()
+    docs.kind = "docs"
+    app = create_multi_connector_app(
+        [docs],
+        auth_token="reload-secret",
+        connector_loader=lambda: available.copy(),
+    )
+    headers = {"Authorization": "Bearer reload-secret"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://connector.test"
+    ) as client:
+        assert (await client.get("/connectors", headers=headers)).json()["connectors"] == ["docs"]
+
+        added = RuntimeConnector("tenant-v1")
+        available["calendar"] = added
+        response = await client.post("/connectors/reload", headers=headers)
+        assert response.status_code == 200
+        assert response.json()["loaded"] == ["calendar"]
+        assert (await client.get("/connectors", headers=headers)).json()["connectors"] == ["calendar", "docs"]
+        scopes = await client.get("/scopes", headers={**headers, "X-Connector-Kind": "calendar"})
+        assert scopes.status_code == 200
+        assert (await client.get("/connectors/calendar/scopes", headers=headers)).json() == {
+            "scopes": [{
+                "tenant_id": "tenant-v1",
+                "connection_id": "connection-1",
+                "principal_id": "tenant-v1-owner",
+            }]
+        }
+
+        assert (await client.post("/connectors/reload")).status_code == 401
+
+        available["calendar"] = RuntimeConnector("tenant-v2")
+        available["drive"] = DummyDocsConnector()
+        available["drive"].kind = "drive"
+        response = await client.post("/connectors/reload", headers=headers)
+        assert response.status_code == 200
+        assert response.json()["connectors"] == ["calendar", "docs", "drive"]
+        scopes = await client.get("/connectors/calendar/scopes", headers=headers)
+        assert scopes.json()["scopes"][0]["tenant_id"] == "tenant-v2"
+        available.clear()
+        response = await client.post("/connectors/reload", headers=headers)
+        assert response.json()["connectors"] == ["docs"]
+        assert (await client.get("/connectors/calendar/scopes", headers=headers)).status_code == 404
 
 
 def test_multi_host_auth_rejection(multi_client: TestClient) -> None:

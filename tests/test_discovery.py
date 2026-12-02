@@ -48,3 +48,25 @@ class AutoDiscoveredConnector(BaseConnector):
 def test_discover_empty_dir(tmp_path: Path) -> None:
     connectors = discover_connectors(tmp_path)
     assert len(connectors) == 0
+
+
+def test_discover_connector_package_with_relative_helper_import(tmp_path: Path) -> None:
+    plugin_dir = tmp_path / "calendar"
+    plugin_dir.mkdir()
+    (plugin_dir / "helper.py").write_text('KIND = "calendar"\n')
+    (plugin_dir / "connector.py").write_text(
+        """
+from stovo_connector_sdk import BaseConnector
+from .helper import KIND
+
+class CalendarConnector(BaseConnector):
+    kind = KIND
+    async def get_scopes(self): return []
+    async def begin_backfill(self, *args, **kwargs): pass
+    async def continue_backfill(self, *args, **kwargs): pass
+    async def list_events(self, *args, **kwargs): pass
+    async def get_snapshot(self, *args, **kwargs): pass
+    async def bulk_authorize(self, *args, **kwargs): pass
+"""
+    )
+    assert discover_connectors(tmp_path)["calendar"].kind == "calendar"

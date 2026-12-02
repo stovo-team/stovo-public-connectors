@@ -220,15 +220,17 @@ Mount this directory into the Stovo Connector Host, or register entry point in `
 
 
 @cli.command("host")
-@click.option("--dir", "connectors_dir", default="./connectors", help="Directory containing connector plugins")
-@click.option("--host", default="0.0.0.0", help="HTTP bind host")
-@click.option("--port", default=8080, type=int, help="HTTP bind port")
-@click.option("--uds", default=None, help="Unix domain socket path")
+@click.option("--dir", "connectors_dir", default="./connectors", envvar="CONNECTOR_DIR", help="Directory containing connector plugins")
+@click.option("--connector", "connector_kind", default=None, envvar="CONNECTOR_KIND", help="Optional single connector kind to host in this sidecar")
+@click.option("--host", default="0.0.0.0", envvar="CONNECTOR_HOST", help="HTTP bind host")
+@click.option("--port", default=8080, type=int, envvar="CONNECTOR_PORT", help="HTTP bind port")
+@click.option("--uds", default=None, envvar="CONNECTOR_UDS", help="Unix domain socket path")
 @click.option("--token", default=lambda: os.environ.get("CONNECTOR_AUTH_TOKEN"), help="Bearer authorization token")
 @click.option("--state-file", default=lambda: os.environ.get("CONNECTOR_STATE_FILE"), help="Private JSON file used to persist managed connection credentials")
 @click.option("--reload", is_flag=True, default=False, help="Enable auto-reload for development")
 def host_connectors(
     connectors_dir: str,
+    connector_kind: str | None,
     host: str,
     port: int,
     uds: str | None,
@@ -236,8 +238,12 @@ def host_connectors(
     state_file: str | None,
     reload: bool,
 ) -> None:
-    """Run the Multi-Connector Host serving discovered connectors."""
+    """Run the Multi-Connector Host (or a single-connector sidecar) serving discovered connectors."""
     connectors = discover_connectors(directory=connectors_dir)
+    if connector_kind:
+        if connector_kind not in connectors:
+            raise click.ClickException(f"Connector '{connector_kind}' not found in {connectors_dir}")
+        connectors = {connector_kind: connectors[connector_kind]}
     click.echo(f"Discovered {len(connectors)} connector(s): {', '.join(connectors.keys()) or 'none'}")
 
     app = create_multi_connector_app(connectors, auth_token=token, state_file=state_file)

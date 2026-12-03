@@ -225,7 +225,6 @@ Mount this directory into the Stovo Connector Host, or register entry point in `
 
 
 @cli.command("host")
-<<<<<<< HEAD
 @click.option("--dir", "connectors_dir", default="./connectors", help="Directory containing connector plugins")
 @click.option("--plugin-dir", default=lambda: os.environ.get("CONNECTOR_PLUGIN_DIR", "/plugins"), help="Writable directory for runtime connector plugins")
 @click.option("--connector", "connector_kind", default=None, envvar="CONNECTOR_KIND", help="Optional single connector kind to host in this sidecar")

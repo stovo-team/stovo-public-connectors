@@ -72,6 +72,11 @@ class {class_name}(BaseConnector):
         # TODO: Return actual tenant and connection scopes
         return [("tenant-default", "conn-{clean_name}-1")]
 
+    def principal_for(self, tenant_id: str, connection_id: str) -> str | None:
+        """Return the owning Stovo principal for this source connection."""
+        # TODO: Resolve the owner from your connector's connection registry.
+        return None
+
     async def begin_backfill(
         self, tenant_id: str, connection_id: str, *, page_size: int = 100
     ) -> BackfillResponse:
@@ -220,16 +225,19 @@ Mount this directory into the Stovo Connector Host, or register entry point in `
 
 
 @cli.command("host")
-@click.option("--dir", "connectors_dir", default="./connectors", envvar="CONNECTOR_DIR", help="Directory containing connector plugins")
+<<<<<<< HEAD
+@click.option("--dir", "connectors_dir", default="./connectors", help="Directory containing connector plugins")
+@click.option("--plugin-dir", default=lambda: os.environ.get("CONNECTOR_PLUGIN_DIR", "/plugins"), help="Writable directory for runtime connector plugins")
 @click.option("--connector", "connector_kind", default=None, envvar="CONNECTOR_KIND", help="Optional single connector kind to host in this sidecar")
-@click.option("--host", default="0.0.0.0", envvar="CONNECTOR_HOST", help="HTTP bind host")
-@click.option("--port", default=8080, type=int, envvar="CONNECTOR_PORT", help="HTTP bind port")
-@click.option("--uds", default=None, envvar="CONNECTOR_UDS", help="Unix domain socket path")
+@click.option("--host", default="0.0.0.0", help="HTTP bind host")
+@click.option("--port", default=8080, type=int, help="HTTP bind port")
+@click.option("--uds", default=None, help="Unix domain socket path")
 @click.option("--token", default=lambda: os.environ.get("CONNECTOR_AUTH_TOKEN"), help="Bearer authorization token")
 @click.option("--state-file", default=lambda: os.environ.get("CONNECTOR_STATE_FILE"), help="Private JSON file used to persist managed connection credentials")
 @click.option("--reload", is_flag=True, default=False, help="Enable auto-reload for development")
 def host_connectors(
     connectors_dir: str,
+    plugin_dir: str,
     connector_kind: str | None,
     host: str,
     port: int,
@@ -240,13 +248,24 @@ def host_connectors(
 ) -> None:
     """Run the Multi-Connector Host (or a single-connector sidecar) serving discovered connectors."""
     connectors = discover_connectors(directory=connectors_dir)
+    runtime_connectors = discover_connectors(directory=plugin_dir)
+    duplicates = sorted(set(connectors).intersection(runtime_connectors))
+    if duplicates:
+        raise click.ClickException(f"Duplicate connector kinds: {', '.join(duplicates)}")
+    connectors.update(runtime_connectors)
     if connector_kind:
         if connector_kind not in connectors:
             raise click.ClickException(f"Connector '{connector_kind}' not found in {connectors_dir}")
         connectors = {connector_kind: connectors[connector_kind]}
     click.echo(f"Discovered {len(connectors)} connector(s): {', '.join(connectors.keys()) or 'none'}")
 
-    app = create_multi_connector_app(connectors, auth_token=token, state_file=state_file)
+    app = create_multi_connector_app(
+        connectors,
+        auth_token=token,
+        state_file=state_file,
+        connector_loader=lambda: discover_connectors(directory=plugin_dir),
+        runtime_connector_kinds=set(runtime_connectors),
+    )
 
     if uds:
         click.echo(f"Starting Multi-Connector Host on Unix Domain Socket: {uds}")

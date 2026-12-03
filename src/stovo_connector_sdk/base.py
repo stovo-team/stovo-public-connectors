@@ -39,6 +39,10 @@ class BaseConnector(ABC):
         """Return the active (tenant_id, connection_id) pairs this connector serves."""
         raise NotImplementedError
 
+    def principal_for(self, tenant_id: str, connection_id: str) -> str | None:
+        """Return the source principal owning a scope, when the connector knows it."""
+        return None
+
     @abstractmethod
     async def begin_backfill(
         self, tenant_id: str, connection_id: str, *, page_size: int = 100

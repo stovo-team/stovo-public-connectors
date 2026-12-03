@@ -29,6 +29,7 @@ class AuthorizationOperation(str, Enum):
 class ScopeItem(BaseModel):
     tenant_id: str
     connection_id: str
+    principal_id: str | None = None
 
 
 class ResourceSnapshot(BaseModel):

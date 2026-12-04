@@ -11,7 +11,7 @@ import logging
 import re
 from typing import Any
 import httpx
-from stovo_connector_sdk.base import ConnectorCursorExpired
+from stovo_connector_sdk.base import ConnectorCursorExpired, ConnectorRateLimited
 
 from .models import (
     GmailAttachment,
@@ -45,8 +45,12 @@ class GmailHistoryExpiredError(GmailClientError, ConnectorCursorExpired):
     """The startHistoryId is out of date; requires full resynchronization."""
 
 
-class GmailQuotaExceededError(GmailClientError):
-    """Gmail API rate limit or quota exceeded after retries."""
+class GmailQuotaExceededError(GmailClientError, ConnectorRateLimited):
+    """Gmail API rate limit or quota exceeded; retry after cooldown."""
+
+    def __init__(self, message: str, *, retry_after_seconds: int = 60) -> None:
+        GmailClientError.__init__(self, message)
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
 
 
 class GmailPolicyDeniedError(GmailClientError):
@@ -55,6 +59,33 @@ class GmailPolicyDeniedError(GmailClientError):
 
 class GmailScopeMissingError(GmailClientError):
     """Requested operation requires an OAuth scope that was not granted."""
+
+
+def _is_quota_error(response: httpx.Response) -> bool:
+    """Recognize Google quota errors, which Gmail reports as HTTP 403."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    error = payload.get("error", {})
+    reasons = [
+        item.get("reason", "")
+        for item in error.get("errors", [])
+        if isinstance(item, dict)
+    ]
+    reasons.extend(
+        item.get("reason", "")
+        for item in error.get("details", [])
+        if isinstance(item, dict)
+    )
+    return any(reason in {"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded"} for reason in reasons)
+
+
+def _retry_after_seconds(response: httpx.Response, *, default: int) -> int:
+    try:
+        return max(1, min(int(float(response.headers.get("Retry-After", default))), 3600))
+    except (TypeError, ValueError):
+        return default
 
 
 def redact_secrets(text: str) -> str:
@@ -80,6 +111,7 @@ class GmailClient:
         self.config = config
         self._http = http_client or httpx.AsyncClient(timeout=15.0)
         self._sent_idempotency_keys: set[str] = set()
+        self._quota_limited_until: datetime | None = None
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -132,9 +164,14 @@ class GmailClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Execute request with exponential backoff on 429/503 and token refresh."""
+        """Execute request with exponential backoff on quota and transient failures."""
         url = f"{GMAIL_API_BASE}/{path.lstrip('/')}"
         last_error = None
+
+        now = datetime.now(timezone.utc)
+        if self._quota_limited_until and now < self._quota_limited_until:
+            retry_after = max(1, int((self._quota_limited_until - now).total_seconds()))
+            raise GmailQuotaExceededError("Gmail API quota cooldown is active.", retry_after_seconds=retry_after)
 
         for attempt in range(MAX_RETRIES):
             token = await self.ensure_valid_token()
@@ -162,6 +199,14 @@ class GmailClient:
                 logger.warning("Gmail API returned %d, retrying in %.2fs", resp.status_code, wait_time)
                 await asyncio.sleep(min(wait_time, 10.0))
                 continue
+
+            if resp.status_code == 403 and _is_quota_error(resp):
+                retry_after = _retry_after_seconds(resp, default=60)
+                self._quota_limited_until = datetime.now(timezone.utc) + timedelta(seconds=retry_after)
+                raise GmailQuotaExceededError(
+                    "Gmail API quota exceeded; retry after cooldown.",
+                    retry_after_seconds=retry_after,
+                )
 
             if resp.status_code == 404 and "history" in path:
                 # History ID is expired or out of date

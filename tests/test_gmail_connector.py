@@ -17,6 +17,7 @@ from connectors.gmail import (
     GmailMessage,
     GmailOAuthScope,
     GmailPolicyDeniedError,
+    GmailQuotaExceededError,
     GmailScopeMissingError,
     GmailSendRequest,
     redact_secrets,
@@ -108,6 +109,31 @@ async def test_oauth_token_revoked():
 
     with pytest.raises(GmailAuthRevokedError):
         await gmail_client.ensure_valid_token()
+
+
+@pytest.mark.asyncio
+async def test_google_403_quota_error_enters_connection_cooldown():
+    config = make_test_config()
+    calls = 0
+
+    def mock_transport(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            403,
+            json={"error": {"errors": [{"reason": "rateLimitExceeded"}]}},
+        )
+
+    gmail_client = GmailClient(
+        config,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(mock_transport)),
+    )
+    with pytest.raises(GmailQuotaExceededError) as first_error:
+        await gmail_client._request("GET", "messages")
+    assert first_error.value.retry_after_seconds == 60
+    with pytest.raises(GmailQuotaExceededError):
+        await gmail_client._request("GET", "messages")
+    assert calls == 1
 
 
 @pytest.mark.asyncio

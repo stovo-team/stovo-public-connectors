@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from examples.minimal_connector import DummyDocsConnector
-from stovo_connector_sdk import create_connector_app
+from stovo_connector_sdk import ConnectorRateLimited, create_connector_app
 
 
 @pytest.fixture
@@ -44,6 +44,26 @@ def test_backfill_begin(test_client: TestClient) -> None:
     data = resp.json()
     assert len(data["snapshots"]) == 2
     assert data["fence_cursor"] == "fence-1"
+
+
+def test_rate_limited_connector_returns_retry_after() -> None:
+    connector = DummyDocsConnector()
+
+    async def rate_limited(*_args, **_kwargs):
+        raise ConnectorRateLimited("upstream quota", retry_after_seconds=47)
+
+    connector.begin_backfill = rate_limited
+    client = TestClient(create_connector_app(connector, auth_token="secret-123"))
+    response = client.get(
+        "/backfill/begin?page_size=10",
+        headers={
+            "Authorization": "Bearer secret-123",
+            "X-Tenant-ID": "tenant-acme",
+            "X-Connection-ID": "connection-docs-1",
+        },
+    )
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "47"
 
 
 def test_bulk_authorize(test_client: TestClient) -> None:

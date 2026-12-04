@@ -11,7 +11,7 @@ from typing import Annotated, Any, Callable
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 
-from .base import BaseConnector, ConnectorCursorExpired
+from .base import BaseConnector, ConnectorCursorExpired, ConnectorRateLimited
 from connectors.gmail.models import GmailConnectionConfig
 from .models import (
     AuthorizeRequest,
@@ -173,6 +173,15 @@ def create_connector_router(
 def create_connector_app(connector: BaseConnector, auth_token: str | None = None) -> FastAPI:
     """Create a FastAPI application serving the Stovo Connector Protocol for a single connector."""
     app = FastAPI(title="Stovo External Connector", version="0.1.0")
+
+    @app.exception_handler(ConnectorRateLimited)
+    async def connector_rate_limited(_request: Request, exc: ConnectorRateLimited):
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "upstream source rate limited; retry later"},
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        )
+
     verify_auth = _build_auth_verifier(auth_token)
     router = create_connector_router(connector, verify_auth=verify_auth)
     app.include_router(router)
@@ -196,6 +205,14 @@ def create_multi_connector_app(
     @app.exception_handler(ConnectorCursorExpired)
     async def cursor_expired(_request: Request, _exc: ConnectorCursorExpired):
         return JSONResponse(status_code=410, content={"detail": "source cursor expired"})
+
+    @app.exception_handler(ConnectorRateLimited)
+    async def connector_rate_limited(_request: Request, exc: ConnectorRateLimited):
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "upstream source rate limited; retry later"},
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        )
 
     verify_auth = _build_auth_verifier(auth_token)
 

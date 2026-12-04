@@ -3,7 +3,7 @@
 Build custom data connectors for Stovo Insight.
 """
 
-from .base import BaseConnector
+from .base import BaseConnector, ConnectorRateLimited
 from .discovery import discover_connectors
 from .models import (
     AuthorizationDecision,
@@ -21,6 +21,7 @@ from .server import create_connector_app, create_connector_router, create_multi_
 
 __all__ = [
     "BaseConnector",
+    "ConnectorRateLimited",
     "create_connector_app",
     "create_connector_router",
     "create_multi_connector_app",

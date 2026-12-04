@@ -21,6 +21,14 @@ class ConnectorCursorExpired(Exception):
     """The source cursor is no longer valid and requires a fresh backfill."""
 
 
+class ConnectorRateLimited(Exception):
+    """The upstream source is rate limited and should be retried later."""
+
+    def __init__(self, message: str, *, retry_after_seconds: int = 60) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+
+
 class BaseConnector(ABC):
     """Abstract base class for building an external data source connector for Stovo Insight."""
 

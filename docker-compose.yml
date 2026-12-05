@@ -1,19 +1,21 @@
 services:
   connectors-host:
-    build: .
+    build:
+      context: ..
+      dockerfile: stovo-public-connectors/Dockerfile
     ports:
       - "${CONNECTOR_PORT:-8080}:8080"
     volumes:
       - connector-state:/data
+      - ${CONNECTOR_MANIFEST_FILE:-./connectors.json}:/etc/stovo/connectors.json:ro
     environment:
-      - CONNECTOR_HOST=0.0.0.0
-      - CONNECTOR_PORT=8080
-      - CONNECTOR_KIND=${CONNECTOR_KIND:-}
-      - CONNECTOR_AUTH_TOKEN=${CONNECTOR_AUTH_TOKEN:-test-secret}
-      - CONNECTOR_STATE_FILE=/data/gmail-connections.json
-      - LOG_LEVEL=info
+      CONNECTOR_HOST: 0.0.0.0
+      CONNECTOR_PORT: 8080
+      CONNECTOR_AUTH_TOKEN: ${CONNECTOR_AUTH_TOKEN:?required}
+      CONNECTOR_STATE_FILE: /data/gmail-connections.json
+      CONNECTOR_MANIFEST_FILE: /etc/stovo/connectors.json
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
       interval: 15s
       timeout: 3s
       retries: 5

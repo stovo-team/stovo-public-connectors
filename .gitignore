@@ -25,3 +25,4 @@ venv/
 ENV/
 .pytest_cache/
 .mypy_cache/
+/target/
